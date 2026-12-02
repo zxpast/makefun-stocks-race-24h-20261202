@@ -23,21 +23,26 @@ const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
 const SLICES = 20;
 const SLICE_UNITS = 12_500_000n; // $12.50 in micro-USDC (quote_scale 6)
 const MAX_SLIPPAGE_BPS = 300;
-const RETRY_UNTIL_BAR = 60; // slices missed (rejected / no bar) are retried until here
+const RETRY_UNTIL_BAR = 119; // slices missed (rejected / no bar) are retried until here (was 60: a slice rejected in the live race got only ~40 bars of second chances, then that leg stayed under-invested for the whole 24h; 119 gives ~100 bars of retries while the bot is still invested early)
 const MIN_NOTIONAL_UNITS = 1_000_000n; // $1.00, the harness minimum
 
-// Filled buy slices per symbol, counted ONLY from harness-reported fills.
-const filledSlices = new Map<string, number>();
+// Filled buy notional per symbol, counted ONLY from harness-reported fills.
+// Slices are derived from filled NOTIONAL, not from fill events: one order
+// can cover several slices (notional = n x $12.50) and fills as ONE fill
+// event, so counting events under-counts by (n-1) slices and re-buys slices
+// already owned. (Fix 2 of 2, 3 Dec 2026; dev-neutral: every dev fill is
+// exactly one slice, so the dev score is unchanged.)
+const filledNotional = new Map<string, bigint>();
 
 await runBars({
   onHello() {
-    for (const s of SYMBOLS) filledSlices.set(s, 0);
+    for (const s of SYMBOLS) filledNotional.set(s, 0n);
   },
 
   onBatch(state, batch) {
     for (const f of batch.fills) {
       if (f.status === 'filled' && f.side === 'buy') {
-        filledSlices.set(f.symbol, (filledSlices.get(f.symbol) ?? 0) + 1);
+        filledNotional.set(f.symbol, (filledNotional.get(f.symbol) ?? 0n) + BigInt(f.notional_quote_units));
       }
     }
     if (state.warmingUp) return [];
@@ -49,7 +54,7 @@ await runBars({
     const orders = [];
     for (const symbol of SYMBOLS) {
       if (state.close(symbol) === null) continue; // no bar yet: retry later
-      const have = filledSlices.get(symbol) ?? 0;
+      const have = Number((filledNotional.get(symbol) ?? 0n) / SLICE_UNITS);
       const missing = due - have;
       if (missing <= 0) continue;
       // Whole slices only, capped by the cash left for this reply.
